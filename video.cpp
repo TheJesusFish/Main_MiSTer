@@ -2189,7 +2189,7 @@ static void set_vrr_infoframes()
 		int horz = v_cur.param.hact + v_cur.param.hbp + v_cur.param.hfp + v_cur.param.hs;
 		int vert = v_cur.param.vact + v_cur.param.vbp + v_cur.param.vfp + v_cur.param.vs;
 		int rate_nom = (int)((v_cur.Fpix * 1000000.0) / (horz * vert) + 0.5);
-		vrr_clk_fr = (vrr_max_fr < rate_nom + 1) ? rate_nom + 1 : vrr_max_fr;
+		vrr_clk_fr = (cfg.vrr_lowlat && supports_vrr_ll() && vrr_max_fr < rate_nom + 1) ? rate_nom + 1 : vrr_max_fr;
 
 		vrr_modes[use_vrr].active = 1;
 		printf("VRR: Set %s active\n", vrr_modes[use_vrr].description);
@@ -2249,7 +2249,7 @@ static void set_vrr_infoframes()
 static void vrr_ll_update()
 {
 	const VideoInfo *vi = &current_video_info;
-	if (!vrr_ll || !vi->htime || !vi->height || !v_cur.Fpix) return;
+	if (!vrr_ll || !vi->htime || !vi->vtime || !vi->height || !v_cur.Fpix) return;
 
 	double oline = (v_cur.param.hact + v_cur.param.hfp + v_cur.param.hs + v_cur.param.hbp) / v_cur.Fpix;
 	double oact = oline * v_cur.param.vact;
@@ -2257,8 +2257,18 @@ static void vrr_ll_update()
 	int off = 16;
 	if (iact > oact) off += (int)((iact - oact) / oline) + 1;
 	if (off > 4095) off = 4095;
-	printf("VRR low latency: offset %d lines\n", off);
-	spi_uio_cmd16(UIO_SET_VRROFF, off);
+
+	int vsbp = v_cur.param.vs + v_cur.param.vbp;
+	int per = (int)((vi->vtime / 100.0) / oline);
+	int lmin = (int)(1000000.0 / (vrr_max_fr * oline)) + 1;
+	if (lmin > per - 2) lmin = per - 2;
+	lmin = (lmin > vsbp) ? lmin - vsbp : 0;
+
+	printf("VRR low latency: offset %d lines, first sync line %d\n", off, lmin);
+	spi_uio_cmd_cont(UIO_SET_VRROFF);
+	spi_w(off);
+	spi_w(lmin);
+	DisableIO();
 }
 
 static void set_vrr_mode()
@@ -2315,13 +2325,12 @@ static void video_set_mode(vmode_custom_t *v, double Fpix)
 #else
 		// variant 2: keep original vblank and adjust pixel clock to max refresh rate
 		int vert = v_fix.param.vact + v_fix.param.vbp + v_fix.param.vfp + v_fix.param.vs;
-		int vert_min = v_fix.param.vact + v_fix.param.vbp + v_fix.param.vs + 1;
-		Fpix = horz * vert_min * vrr_clk_fr;
+		Fpix = horz * vert * vrr_clk_fr;
 		Fpix /= 1000000.f;
 		setPLL(Fpix, &v_cur);
 #endif
 
-		double freq_max = (v_cur.Fpix * 1000000.f) / (horz * vert_min);
+		double freq_max = (v_cur.Fpix * 1000000.f) / (horz * vert);
 		double freq_min = vrr_min_fr;
 		int vfp_vrr = 0;
 		if (freq_min && freq_min < freq_max)
@@ -2847,6 +2856,7 @@ void video_hdmi_power(int on)
 
 void video_poll()
 {
+	static unsigned long ms_lost_tmr = 0;
 	if (!hdmi_has_int()) return;
 
 	cec_poll();
@@ -2870,21 +2880,34 @@ void video_poll()
 			// and internal display termination (Monitor Sense) are fully high and stable
 			if (hpd_high && MS_high)
 			{
-				hdmi_need_init = 1;
-				if (hdmi_power)
+				if (!CheckTimer(ms_lost_tmr))
 				{
-					printf("[HDMI] HPD and Monitor Sense Stable. Power up, re-initializing...\n");
-					video_hdmi_power(1);
+					printf("[HDMI] Monitor Sense glitch ignored\n");
 				}
 				else
 				{
-					printf("[HDMI] HPD and Monitor Sense Stable, but HDMI is powered down. Will re-init upon wakeup.\n");
+					hdmi_need_init = 1;
+					if (hdmi_power)
+					{
+						printf("[HDMI] HPD and Monitor Sense Stable. Power up, re-initializing...\n");
+						video_hdmi_power(1);
+					}
+					else
+					{
+						printf("[HDMI] HPD and Monitor Sense Stable, but HDMI is powered down. Will re-init upon wakeup.\n");
+					}
 				}
+				ms_lost_tmr = 0;
+			}
+			else if (hpd_high)
+			{
+				ms_lost_tmr = GetTimer(1000);
 			}
 			else
 			{
 				printf("[HDMI] Link lost or re-routing (HPD=%d, MS=%d)\n", hpd_high, MS_high);
 				tmds_power(0);
+				ms_lost_tmr = 0;
 			}
 		}
 	}
